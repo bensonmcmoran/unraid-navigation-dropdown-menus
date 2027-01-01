@@ -24,5 +24,37 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes php-cli
 
+      - name: Install browser test packages
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser" --no-audit --no-fund playwright@1.66.1 jquery@3.7.1
+          echo "NODE_PATH=$RUNNER_TEMP/browser/node_modules" >> "$GITHUB_ENV"
+          echo "JND_REQUIRE_BROWSER=1" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install --with-deps chromium-headless-shell
+
       - name: Validate repository
         run: python3 tools/validate.py --self-test
+
+  other-browsers:
+    name: Browser tests (${{ matrix.browser }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [firefox, webkit]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install browser and test packages
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser" --no-audit --no-fund playwright@1.66.1 jquery@3.7.1
+          "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install --with-deps ${{ matrix.browser }}
+
+      - name: Run browser tests
+        env:
+          JND_BROWSER: ${{ matrix.browser }}
+          JND_REQUIRE_BROWSER: "1"
+        # One test at a time: four at once are too much for Firefox on this small machine.
+        run: NODE_PATH="$RUNNER_TEMP/browser/node_modules" JND_PARALLEL=1 node tools/browser_tests.mjs src/nav-dropdowns.js src/nav-dropdowns.css
