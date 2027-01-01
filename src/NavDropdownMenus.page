@@ -13,13 +13,19 @@ if (!function_exists('jnd_clean_label')) {
         return $value !== '' ? $value : (string)$fallback;
     }
 
-    function jnd_page_label($page) {
-        $fallback = (string)($page['name'] ?? '');
-        $raw = $page['Title'] ?? ($page['Name'] ?? $fallback);
+    /* Unraid's _() returns HTML, for example &apos; for an apostrophe. The menu shows plain text. */
+    function jnd_translated_label($raw, $fallback = '') {
         if (function_exists('_')) {
             $raw = _((string)$raw);
         }
-        return jnd_clean_label($raw, $fallback);
+        $label = html_entity_decode(jnd_clean_label($raw), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        return trim($label) !== '' ? trim($label) : (string)$fallback;
+    }
+
+    function jnd_page_label($page) {
+        $fallback = (string)($page['name'] ?? '');
+        $raw = $page['Title'] ?? ($page['Name'] ?? $fallback);
+        return jnd_translated_label($raw, $fallback);
     }
 
     function jnd_safe_page_name($value) {
@@ -448,6 +454,13 @@ if (!function_exists('jnd_clean_label')) {
         return '/' . $section . '/Browse?dir=' . rawurlencode($mountpoint);
     }
 
+    /* The file time makes browsers load a reinstalled build of the same version. */
+    function jnd_asset_version($file, $version) {
+        global $docroot;
+        $time = @filemtime(rtrim((string)$docroot, '/') . '/plugins/nav.dropdown.menus/' . $file);
+        return $time === false ? (string)$version : $version . '-' . $time;
+    }
+
     function jnd_folder_icon_descriptor() {
         return ['kind' => 'class', 'className' => 'fa fa-folder-o'];
     }
@@ -505,6 +518,36 @@ if (!function_exists('jnd_clean_label')) {
     }
 }
 
+if (!function_exists('jnd_reported_unmounted')) {
+    /*
+     * Unraid offers a disk's folder only while fsStatus is "Mounted". It is anything else while
+     * the array is stopped or the disk cannot be mounted. Without the field nothing is known.
+     */
+    function jnd_reported_unmounted($disk) {
+        if (!is_array($disk) || !isset($disk['fsStatus']) || !is_scalar($disk['fsStatus'])) return false;
+        return strtolower(trim((string)$disk['fsStatus'])) !== 'mounted';
+    }
+}
+
+if (!function_exists('jnd_data_mount_available')) {
+    /*
+     * A combined boot/data pool keeps a data link only for a real mount: a direct,
+     * non-symlinked child of $root that sits on a different device than $root.
+     * An existing but unmounted directory shares its parent's device and is rejected.
+     */
+    function jnd_data_mount_available($mountpoint, $root = '/mnt') {
+        $mountpoint = rtrim(trim((string)$mountpoint), '/');
+        $root = rtrim((string)$root, '/');
+        if ($root === '' || strpos($mountpoint, $root . '/') !== 0) return false;
+        $leaf = substr($mountpoint, strlen($root) + 1);
+        if ($leaf === '' || $leaf === '.' || $leaf === '..' || strpos($leaf, '/') !== false) return false;
+        if (is_link($mountpoint) || !is_dir($mountpoint) || realpath($mountpoint) !== $mountpoint) return false;
+        $dir = @stat($mountpoint);
+        $parent = @stat($root);
+        return is_array($dir) && is_array($parent) && $dir['dev'] !== $parent['dev'];
+    }
+}
+
 $jndBootstrap = (static function () {
     global $var, $display, $disks, $shares, $users, $docroot;
 
@@ -513,7 +556,7 @@ $jndBootstrap = (static function () {
 
     $jndBootstrap = [
         'schema' => 3,
-        'version' => '1.0.2',
+        'version' => '1.0.3',
         'unraidVersion' => (string)($var['version'] ?? ''),
         'providers' => [],
         'dropdowns' => [
@@ -565,6 +608,13 @@ $jndBootstrap = (static function () {
     $jndPools = [];
     $jndArray = [];
     $jndBoot = null;
+    $jndInternalBootMode = 'no';
+    $jndPoolBootModes = [];
+    $jndPoolFirstMounts = [];
+    $jndPoolUnmounted = [];
+    $jndPoolDevices = [];
+    $jndBootDevices = [];
+    $jndUsbListed = false;
 
     if (isset($disks) && is_array($disks)) {
         foreach ($disks as $diskKey => $disk) {
@@ -576,7 +626,45 @@ $jndBootstrap = (static function () {
             $status = (string)($disk['status'] ?? '');
             $mountpoint = trim((string)($disk['fsMountpoint'] ?? ''));
 
+            // Match native Unraid: the first named member of each pool determines
+            // its bootPool value (no|yes|dedicated), even if that member is unavailable.
+            if ($type === 'cache' && $name !== '') {
+                $modePool = function_exists('pool_name')
+                    ? (string)pool_name($name)
+                    : preg_replace('/\d+$/', '', $name);
+                if ($modePool === '') $modePool = $name;
+                if (!array_key_exists($modePool, $jndPoolBootModes)) {
+                    $rawBootMode = $disk['bootPool'] ?? 'no';
+                    $bootMode = is_scalar($rawBootMode) ? strtolower(trim((string)$rawBootMode)) : 'no';
+                    $jndPoolBootModes[$modePool] = in_array($bootMode, ['yes', 'dedicated'], true)
+                        ? $bootMode : 'no';
+                    // Only the first member carries the mountpoint; keep it if that disk is missing.
+                    $jndPoolFirstMounts[$modePool] = $mountpoint;
+                }
+                // Normally only the first member reports the state, also if that disk is missing.
+                if (isset($disk['fsStatus'])) {
+                    $jndPoolUnmounted[$modePool] = ($jndPoolUnmounted[$modePool] ?? true) && jnd_reported_unmounted($disk);
+                }
+            }
+            if ($type === 'flash') $jndUsbListed = true;
+
+            // A removed array disk that parity emulates has no device but stays mounted.
+            if ($type === 'data' && $name !== '' && $device === '' && $mountpoint !== '' &&
+                strtolower(trim((string)($disk['fsStatus'] ?? ''))) === 'mounted') {
+                $jndArray[] = [
+                    'type' => 'item',
+                    'label' => jnd_disk_label($name),
+                    'href' => jnd_file_browser_href('Main', $mountpoint),
+                    'icon' => jnd_folder_icon_descriptor(),
+                    'indent' => 1,
+                ];
+                continue;
+            }
+
             if ($name === '' || $device === '' || $status === 'DISK_NP') continue;
+
+            // Unraid lists the device it started from as type Boot (internal) or Flash (USB).
+            if ($type === 'boot') $jndBootDevices[] = $device;
 
             if ($type === 'flash' || $name === 'flash') {
                 if ($mountpoint === '') $mountpoint = '/boot';
@@ -606,10 +694,11 @@ $jndBootstrap = (static function () {
                     $jndPools[$pool]['mountpoint'] = $mountpoint;
                 }
                 $jndPools[$pool]['members'][] = $name;
+                $jndPoolDevices[$pool][] = $device;
                 continue;
             }
 
-            if (in_array($type, ['parity', 'data', 'disk'], true) && $mountpoint !== '') {
+            if (in_array($type, ['parity', 'data', 'disk'], true) && $mountpoint !== '' && !jnd_reported_unmounted($disk)) {
                 $jndArray[] = [
                     'type' => 'item',
                     'label' => jnd_disk_label($name),
@@ -621,22 +710,78 @@ $jndBootstrap = (static function () {
         }
     }
 
-    if (!empty($jndPools)) {
-        $jndMain[] = ['type' => 'heading', 'label' => 'Pool Devices'];
-        uksort($jndPools, 'strnatcasecmp');
-
-        foreach ($jndPools as $pool => $poolData) {
-            $mountpoint = trim((string)($poolData['mountpoint'] ?? ''));
-            if ($mountpoint === '') $mountpoint = '/mnt/' . $pool;
-
-            $jndMain[] = [
-                'type' => 'item',
-                'label' => ucfirst($pool),
-                'href' => jnd_file_browser_href('Main', $mountpoint),
-                'icon' => jnd_folder_icon_descriptor(),
-                'indent' => 1,
-            ];
+    /*
+     * Boot pools (native bootPool metadata, never member count):
+     *   dedicated - boot-only pool: reachable at /boot only; no data mount.
+     *   yes       - combined boot and data pool: /boot plus its data mount, kept
+     *               only when that mount is verified; nothing is fabricated.
+     * Several flagged pools are not treated as invalid; /boot is listed once.
+     * A flagged pool does not prove an internal boot: the server can still have
+     * started from USB. Then the USB entry stays as it is.
+     */
+    $bootPools = array_filter($jndPoolBootModes, static fn($mode) => $mode !== 'no');
+    foreach ($bootPools as $bootPool => $bootMode) {
+        if (!isset($jndPools[$bootPool])) continue;
+        $dataMount = $jndPools[$bootPool]['mountpoint'];
+        if ($dataMount === '') $dataMount = $jndPoolFirstMounts[$bootPool];
+        if ($dataMount === '') $dataMount = '/mnt/' . $bootPool;
+        if ($bootMode === 'dedicated' || !jnd_data_mount_available($dataMount)) {
+            unset($jndPools[$bootPool]);
+        } else {
+            $jndPools[$bootPool]['mountpoint'] = $dataMount;
         }
+    }
+    if (!empty($jndBootDevices) || ($jndBoot === null && !$jndUsbListed && !empty($bootPools))) {
+        $jndInternalBootMode = empty($bootPools) ? 'yes' : (string)reset($bootPools);
+        // With several flagged pools, use the one whose devices hold /boot.
+        foreach ($bootPools as $bootPool => $bootMode) {
+            if (array_intersect($jndPoolDevices[$bootPool] ?? [], $jndBootDevices)) {
+                $jndInternalBootMode = $bootMode;
+                break;
+            }
+        }
+        $nativeLabel = $jndInternalBootMode === 'dedicated'
+            ? 'Internal Boot(Dedicated)' : 'Internal Boot';
+        $jndBoot = [
+            'type' => 'item',
+            'label' => jnd_translated_label($nativeLabel, $nativeLabel),
+            'href' => jnd_file_browser_href('Main', '/boot'),
+            'icon' => jnd_folder_icon_descriptor(),
+            'indent' => 1,
+        ];
+    }
+
+    // A pool that is not mounted has no folder to open. Boot pools were checked above.
+    foreach ($jndPools as $pool => $poolData) {
+        if (($jndPoolBootModes[$pool] ?? 'no') === 'no' && !empty($jndPoolUnmounted[$pool])) unset($jndPools[$pool]);
+    }
+
+    /*
+     * Like Unraid's Main page: after an internal boot, the data part of a boot pool belongs to
+     * "Boot Pool". After a USB start Unraid shows such a pool nowhere; its data stays reachable
+     * under "Pool Devices".
+     */
+    $jndPoolItems = [];
+    $jndBootDataItems = [];
+    uksort($jndPools, 'strnatcasecmp');
+    foreach ($jndPools as $pool => $poolData) {
+        $mountpoint = trim((string)($poolData['mountpoint'] ?? ''));
+        if ($mountpoint === '') $mountpoint = '/mnt/' . $pool;
+
+        $item = [
+            'type' => 'item',
+            'label' => ucfirst($pool),
+            'href' => jnd_file_browser_href('Main', $mountpoint),
+            'icon' => jnd_folder_icon_descriptor(),
+            'indent' => 1,
+        ];
+        if ($jndInternalBootMode !== 'no' && isset($bootPools[$pool])) $jndBootDataItems[] = $item;
+        else $jndPoolItems[] = $item;
+    }
+
+    if (!empty($jndPoolItems)) {
+        $jndMain[] = ['type' => 'heading', 'label' => 'Pool Devices'];
+        foreach ($jndPoolItems as $item) $jndMain[] = $item;
     }
 
     if (!empty($jndArray)) {
@@ -647,8 +792,12 @@ $jndBootstrap = (static function () {
 
     if ($jndBoot !== null) {
         if (!empty($jndMain)) $jndMain[] = ['type' => 'separator'];
-        $jndMain[] = ['type' => 'heading', 'label' => 'Boot Device'];
+        // The USB heading stays the literal v1.0.2 text; only the boot-pool heading is translated.
+        $bootHeading = $jndInternalBootMode === 'no' ? 'Boot Device'
+            : jnd_translated_label('Boot Pool', 'Boot Pool');
+        $jndMain[] = ['type' => 'heading', 'label' => $bootHeading];
         $jndMain[] = $jndBoot;
+        foreach ($jndBootDataItems as $item) $jndMain[] = $item;
     }
 
     $jndBootstrap['providers']['Main'] = $jndMain;
@@ -792,11 +941,11 @@ $jndBootstrap = (static function () {
     return $jndBootstrap;
 })();
 
-$jndJsonFlags = JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE |
+$jndJsonFlags = JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE |
              JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
 ?>
-<link rel="stylesheet" href="/plugins/nav.dropdown.menus/nav-dropdowns.css?v=<?=rawurlencode((string)$jndBootstrap['version'])?>">
+<link rel="stylesheet" href="/plugins/nav.dropdown.menus/nav-dropdowns.css?v=<?=rawurlencode(jnd_asset_version('nav-dropdowns.css', $jndBootstrap['version']))?>">
 <script>
 window.JND_BOOTSTRAP = <?php echo json_encode($jndBootstrap, $jndJsonFlags); ?>;
 </script>
-<script defer src="/plugins/nav.dropdown.menus/nav-dropdowns.js?v=<?=rawurlencode((string)$jndBootstrap['version'])?>"></script>
+<script defer src="/plugins/nav.dropdown.menus/nav-dropdowns.js?v=<?=rawurlencode(jnd_asset_version('nav-dropdowns.js', $jndBootstrap['version']))?>"></script>

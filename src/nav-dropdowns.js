@@ -5,7 +5,7 @@
 (() => {
     'use strict';
 
-    const BUILD = '1.0.2';
+    const BUILD = '1.0.3';
     const BOOT = window.JND_BOOTSTRAP;
     const ALL_TARGETS = ['Main', 'Shares', 'Users', 'Settings', 'Plugins', 'Docker', 'VMs', 'Tools'];
     const TARGETS = ALL_TARGETS.filter(target => BOOT?.dropdowns?.[target] !== false);
@@ -18,10 +18,18 @@
     const SYNC_CHANNEL_SCHEMA = 1;
     const SYNC_CHANNEL_NAME = 'jnd-nav-sync-v1';
     const REQUEST_TIMEOUT_MS = 6000;
-    const ACTION_TIMEOUT_MS = 30000;
+    // Unraid itself waits up to 30 seconds for a VM and longer for some containers before it answers.
+    const ACTION_TIMEOUT_MS = 120000;
     const TRANSITION_POLL_MS = 850;
     const NATIVE_LIFECYCLE_REFRESH_DELAY_MS = 500;
     const TRANSITION_TIMEOUT_MS = 60000;
+    // Stop all can take several minutes: Docker may wait for each container.
+    const UNSETTLED_TIMEOUT_MS = 300000;
+    const UNSETTLED_POLL_MS = 3000;
+    // For an action whose answer goes to another page or tab: Unraid's 30 seconds plus the normal limit.
+    const OBSERVED_TRANSITION_TIMEOUT_MS = 90000;
+    // The Dashboard reloads its list after an action. If that never happens, the menu stops waiting for it.
+    const DASHBOARD_RELOAD_LIMIT_MS = 10000;
     const ALLOWED_HOVER_OPEN_MS = new Set([75, 100, 150, 200]);
     const configuredHoverOpenMs = Number(BOOT?.preferences?.hoverOpenMs);
     const HOVER_OPEN_MS = ALLOWED_HOVER_OPEN_MS.has(configuredHoverOpenMs) ? configuredHoverOpenMs : 100;
@@ -66,6 +74,13 @@
         transitions: new Map(),
         transitionTimer: null,
         transitionPollInFlight: false,
+        renderedSignature: null,
+        pressed: false,
+        pendingItems: null,
+        leavingUntil: 0,
+        touching: false,
+        spaceTarget: null,
+        unsettled: {},
         syncChannel: null,
         syncSource: '',
         attached: false,
@@ -148,6 +163,14 @@
         overlay.addEventListener('mouseenter', cancelClose);
         overlay.addEventListener('mouseleave', scheduleClose);
         overlay.addEventListener('keydown', onOverlayKeyDown);
+        // Space acts when it is released. It counts only on the button on which it was pressed.
+        overlay.addEventListener('keyup', event => {
+            if (event.key === ' ' && event.target !== state.spaceTarget) event.preventDefault();
+        });
+        overlay.addEventListener('pointerdown', event => {
+            // Left and middle click. The contextmenu listener releases it for Ctrl+click on a Mac.
+            if (event.button === 0 || event.button === 1) state.pressed = true;
+        });
         overlay.addEventListener('click', (event) => {
             if (!window.matchMedia('(max-width: 767px)').matches) return;
 
@@ -159,6 +182,8 @@
 
             event.preventDefault();
             wrap.classList.toggle('jnd-mobile-submenu-open');
+            // The menu is longer now and may need its own scrolling.
+            positionOverlay();
         });
 
         document.body.appendChild(overlay);
@@ -282,13 +307,111 @@
         }
     }
 
+    function transitionStoreKey() {
+        return `jnd-transitions:${cleanText(window.location.host).toLowerCase()}:${BUILD}`;
+    }
+
+    /* Keep running actions across a page change in this tab. */
+    function storeTransitions() {
+        try {
+            if (state.transitions.size) {
+                sessionStorage.setItem(transitionStoreKey(), JSON.stringify([...state.transitions.values()]));
+            } else {
+                sessionStorage.removeItem(transitionStoreKey());
+            }
+        } catch (_) {}
+    }
+
+    /*
+     * Actions without a known final state, such as pause or Stop all. For a limited time, also
+     * after a page change in this tab, a stored list may be old and an open menu keeps asking.
+     * No answer ends this early: several actions can run at once, and some answers never arrive.
+     */
+    function setUnsettled(target, limit) {
+        state.unsettled[target] = Math.max(state.unsettled[target] || 0, Date.now() + limit);
+        try { sessionStorage.setItem(transitionStoreKey() + ':unsettled', JSON.stringify(state.unsettled)); } catch (_) {}
+    }
+
+    function isUnsettled(target) {
+        const left = Number(state.unsettled[target] || 0) - Date.now();
+        return left > 0 && left <= UNSETTLED_TIMEOUT_MS;
+    }
+
+    function restoreUnsettled() {
+        try {
+            const stored = JSON.parse(sessionStorage.getItem(transitionStoreKey() + ':unsettled') || '{}');
+            for (const target of ['Docker', 'VMs']) {
+                if (Number.isFinite(stored?.[target])) state.unsettled[target] = stored[target];
+            }
+        } catch (_) {}
+    }
+
+    function restoreTransitions() {
+        restoreUnsettled();
+        let stored = null;
+        try { stored = JSON.parse(sessionStorage.getItem(transitionStoreKey()) || '[]'); } catch (_) {}
+        if (!Array.isArray(stored)) return;
+
+        const now = Date.now();
+        for (const entry of stored) {
+            const control = validSyncControl(entry?.target, entry, entry?.expectedState);
+            const startedAt = Number(entry?.startedAt);
+            if (!control || !Number.isFinite(startedAt) || startedAt > now) continue;
+
+            // The page that sent the action is gone, so its answer never arrives here.
+            const transition = beginTransition(entry.target, control, entry.expectedState, {observed: true});
+            transition.startedAt = startedAt;
+            transition.expiresAt = startedAt + OBSERVED_TRANSITION_TIMEOUT_MS;
+            transition.confirmed = control.kind === 'docker' && entry.confirmed === true;
+            // The new page may have to forget what the old page cached before the action ended.
+            invalidateProviderObservation(entry.target);
+        }
+        pruneExpiredTransitions();
+        storeTransitions();
+    }
+
+    /* Unraid's Dashboard shows its spinner until it has reloaded its list, also when Docker or
+     * the VM was finished much earlier. The menu shows the action for the same time. */
+    function holdForDashboard(control) {
+        if (window.location.pathname.replace(/\/+$/, '') !== '/Dashboard' || typeof window.loadlist !== 'function') return;
+        const transition = state.transitions.get(controlKey(control));
+        // A late answer must not hold a newer action.
+        if (!transition || transition.action !== control.action) return;
+        transition.heldSince = Date.now();
+        transition.heldUntil = transition.heldSince + DASHBOARD_RELOAD_LIMIT_MS;
+    }
+
+    function isHeld(transition) {
+        const left = Number(transition?.heldUntil || 0) - Date.now();
+        return left > 0 && left <= DASHBOARD_RELOAD_LIMIT_MS;
+    }
+
+    /* A reload that was already running when the action ended may still show the old state. */
+    function releaseDashboardHolds(reloadStartedAt) {
+        const targets = new Set();
+        for (const transition of [...state.transitions.values()]) {
+            if (!transition.heldUntil || transition.heldSince > reloadStartedAt) continue;
+            transition.heldUntil = 0;
+            targets.add(transition.target);
+            // Docker's answer was final: a container that has stopped again must not wait for "started".
+            // A VM may still be shutting down after Unraid's 30 seconds.
+            if (transition.kind === 'docker') state.transitions.delete(transition.key);
+        }
+        if (!targets.size) return;
+        storeTransitions();
+        for (const target of targets) {
+            invalidateProviderObservation(target);
+            refreshOpenProvider(target, 'Dashboard reload');
+        }
+    }
+
     function getTransition(control) {
         pruneExpiredTransitions();
         const key = controlKey(control);
         return key ? (state.transitions.get(key) || null) : null;
     }
 
-    function beginTransition(target, control, expectedState) {
+    function beginTransition(target, control, expectedState, options = {}) {
         const key = controlKey(control);
         if (!key) return null;
 
@@ -301,24 +424,43 @@
             action: cleanText(control.action),
             expectedState: cleanText(expectedState).toLowerCase(),
             actionComplete: false,
+            // Observed: started by another page or tab, whose answer may never be reported.
+            observed: options?.observed === true,
             startedAt: now,
-            expiresAt: now + TRANSITION_TIMEOUT_MS,
+            expiresAt: now + (options?.observed === true
+                ? OBSERVED_TRANSITION_TIMEOUT_MS
+                : ACTION_TIMEOUT_MS + TRANSITION_TIMEOUT_MS),
         };
 
         state.transitions.set(key, transition);
+        storeTransitions();
         return transition;
     }
 
     function clearTransition(control) {
         const key = controlKey(control);
         if (key) state.transitions.delete(key);
+        storeTransitions();
     }
 
-    function markTransitionActionComplete(control) {
+    /*
+     * confirmed: Docker answered "success", which it does only after the container has started or
+     * stopped. A VM may still be shutting down when Unraid answers.
+     */
+    function markTransitionActionComplete(control, confirmed = false) {
         const key = controlKey(control);
         if (!key) return null;
         const transition = state.transitions.get(key) || null;
-        if (transition) transition.actionComplete = true;
+        if (transition && !transition.actionComplete) {
+            transition.actionComplete = true;
+            transition.expiresAt = Date.now() + TRANSITION_TIMEOUT_MS;
+            storeTransitions();
+        }
+        if (confirmed && transition?.kind === 'docker' && transition.action === control.action) {
+            transition.confirmed = true;
+            storeTransitions();
+            watchAfterStart(transition);
+        }
         return transition;
     }
 
@@ -346,7 +488,7 @@
         return normalized;
     }
 
-    function publishSync(phase, target, control, expectedState) {
+    function publishSync(phase, target, control, expectedState, confirmed = false) {
         if (!state.syncChannel || !['begin', 'refresh', 'cancel'].includes(phase)) return;
         const normalized = validSyncControl(target, control, expectedState);
         if (!normalized) return;
@@ -358,6 +500,7 @@
                 target,
                 control: normalized,
                 expectedState: cleanText(expectedState).toLowerCase(),
+                confirmed: confirmed === true,
                 time: Date.now(),
             });
         } catch (_) {}
@@ -377,9 +520,12 @@
                 if (state.activeTarget !== target) return;
                 renderMenu(items);
                 requestAnimationFrame(positionOverlay);
-                if (hasTransitionsFor(target)) scheduleTransitionPolling();
+                scheduleTransitionPolling();
             })
-            .catch(error => console.warn('[JND] ' + target + ' ' + warningLabel + ' refresh failed:', error));
+            .catch(error => {
+                console.warn('[JND] ' + target + ' ' + warningLabel + ' refresh failed:', error);
+                scheduleTransitionPolling();
+            });
     }
 
     function handleSyncMessage(event) {
@@ -395,7 +541,11 @@
         const snapshot = state.activeTarget === msg.target ? cachePeek(msg.target)?.items : null;
 
         if (msg.phase === 'begin') {
-            beginTransition(msg.target, control, msg.expectedState);
+            const transition = beginTransition(msg.target, control, msg.expectedState, {observed: true});
+            // A sleeping tab gets the message late.
+            transition.startedAt = Math.min(transition.startedAt, time);
+            transition.expiresAt = transition.startedAt + OBSERVED_TRANSITION_TIMEOUT_MS;
+            storeTransitions();
             invalidateProviderObservation(msg.target);
             renderTransitionSnapshot(msg.target, snapshot);
             return;
@@ -408,7 +558,11 @@
             return;
         }
 
-        markTransitionActionComplete(control);
+        const completed = markTransitionActionComplete(control, msg.confirmed === true);
+        if (completed) {
+            completed.expiresAt = Math.min(completed.expiresAt, time + TRANSITION_TIMEOUT_MS);
+            storeTransitions();
+        }
         invalidateProviderObservation(msg.target);
         refreshStockPage(msg.target);
         refreshOpenProvider(msg.target, 'cross-tab');
@@ -452,20 +606,63 @@
         return null;
     }
 
+    /* Empty if the action is for all containers or VMs. */
+    function actionId(target, data) {
+        const parsed = parseAjaxData(data);
+        return cleanText(target === 'Docker' ? parsed.container : parsed.uuid);
+    }
+
+    /* Another action, such as pause, replaces the expected result of an earlier start or stop. */
+    function dropReplacedTransitions(target, data) {
+        const id = actionId(target, data);
+        for (const transition of [...state.transitions.values()]) {
+            if (transition.target !== target || (id && transition.id !== id)) continue;
+            const control = {kind: transition.kind, id: transition.id, action: transition.action};
+            clearTransition(control);
+            publishSync('cancel', target, control, transition.expectedState);
+        }
+        if (id) {
+            // Another tab may remember a start that this tab does not know.
+            const control = target === 'Docker' ? {kind: 'docker', id, action: 'start'} : {kind: 'vm', id, action: 'domain-start'};
+            publishSync('cancel', target, control, 'started');
+        }
+    }
+
+    /* No answer will come for this action any more. Only the displayed state can end it. */
+    function watchTransitionOnly(transition) {
+        transition.observed = true;
+        transition.expiresAt = Math.min(transition.expiresAt, transition.startedAt + OBSERVED_TRANSITION_TIMEOUT_MS);
+        invalidateProviderObservation(transition.target);
+    }
+
+    /* A container with a wrong setting often stops some seconds after its start. */
+    function watchAfterStart(transition) {
+        if (transition.kind === 'docker' && transition.action === 'start') setUnsettled(transition.target, DYNAMIC_CACHE_MS);
+    }
+
+    /* The container did start, and Docker reports that it has stopped again since then. */
+    function startedAndStopped(transition, item, currentState) {
+        return transition.confirmed === true && transition.action === 'start' && currentState === 'stopped' &&
+            Number.isInteger(item.exitedAgo) && item.exitedAgo * 1000 <= Date.now() - transition.startedAt + 2000;
+    }
+
     function reconcileTransitions(target, items) {
         pruneExpiredTransitions();
 
         for (const [key, transition] of state.transitions) {
-            if (transition?.target !== target) continue;
+            if (transition?.target !== target || isHeld(transition)) continue;
 
             const item = findControlItem(items, transition);
             if (!item) continue;
 
             const currentState = cleanText(item.state).toLowerCase();
-            if (transition.actionComplete === true && currentState === transition.expectedState) {
+            if ((transition.actionComplete === true || transition.observed === true) &&
+                (currentState === transition.expectedState || startedAndStopped(transition, item, currentState))) {
                 state.transitions.delete(key);
+                watchAfterStart(transition);
             }
         }
+        storeTransitions();
     }
 
     function transitionColorClass(transition, itemState = '') {
@@ -492,6 +689,8 @@
         wrapper.setAttribute('role', 'status');
         wrapper.setAttribute('aria-label', label);
         wrapper.setAttribute('aria-busy', 'true');
+        // Holds the keyboard position while there is no button.
+        wrapper.tabIndex = 0;
         wrapper.title = label;
         wrapper.appendChild(spinner);
         return wrapper;
@@ -508,16 +707,21 @@
         stopTransitionPolling();
 
         const target = state.activeTarget;
-        if (!target || !['Docker', 'VMs'].includes(target) || !hasTransitionsFor(target)) return;
+        if (!target || !['Docker', 'VMs'].includes(target)) return;
+        // A spinner that is still drawn needs another redraw even if its transition is over.
+        if (!hasTransitionsFor(target) && !isUnsettled(target) && !state.overlay?.querySelector('[aria-busy="true"]')) return;
 
-        state.transitionTimer = setTimeout(pollVisibleTransitions, delay);
+        // Without a spinner to end, asking less often is enough.
+        const spinner = hasTransitionsFor(target) || state.overlay?.querySelector('[aria-busy="true"]');
+        state.transitionTimer = setTimeout(pollVisibleTransitions, spinner ? delay : UNSETTLED_POLL_MS);
     }
 
     async function pollVisibleTransitions() {
         state.transitionTimer = null;
 
+        // A transition that expired since the last poll still needs this last redraw.
         const target = state.activeTarget;
-        if (!target || !['Docker', 'VMs'].includes(target) || !hasTransitionsFor(target)) return;
+        if (!target || !['Docker', 'VMs'].includes(target)) return;
 
         if (state.transitionPollInFlight) {
             scheduleTransitionPolling();
@@ -535,12 +739,15 @@
             }
         } catch (error) {
             console.warn(`[JND] ${target} transition refresh failed:`, error);
+            if (state.activeTarget === target && !hasTransitionsFor(target)) {
+                // Nothing will redraw the menu any more; do not leave an endless spinner behind.
+                renderMenu(cachePeek(target)?.items || [{type: 'item', label: 'Dropdown data unavailable', href: null}]);
+                requestAnimationFrame(positionOverlay);
+            }
         } finally {
             state.transitionPollInFlight = false;
 
-            if (state.activeTarget === target && hasTransitionsFor(target)) {
-                scheduleTransitionPolling();
-            }
+            if (state.activeTarget === target) scheduleTransitionPolling();
         }
     }
 
@@ -891,6 +1098,9 @@
 
     function renderLoading() {
         ensureOverlay();
+        state.renderedSignature = null;
+        state.pendingItems = null;
+        state.pressed = false;
         state.scroll.replaceChildren();
 
         const loading = document.createElement('div');
@@ -899,16 +1109,99 @@
         state.scroll.appendChild(loading);
     }
 
+    function overlayFocusables() {
+        return Array.from(
+            state.overlay?.querySelectorAll('a[href], button:not([disabled]), .jnd-submenu-trigger[tabindex="0"], [aria-busy="true"][tabindex="0"]') || []
+        ).filter(el => el.offsetParent !== null);
+    }
+
+    function focusRowLabel(element) {
+        const row = element.closest('.jnd-status-row, .jnd-row, .jnd-heading, .jnd-submenu-trigger');
+        return cleanText(row?.querySelector('.jnd-label')?.textContent);
+    }
+
+    function focusRowHref(element) {
+        const row = element.closest('.jnd-status-row, .jnd-row, .jnd-heading, .jnd-submenu-trigger');
+        const link = row?.matches('a[href]') ? row : row?.querySelector('a[href]');
+        return link?.getAttribute('href') || '';
+    }
+
+    function focusClass(element) {
+        if (element.getAttribute('aria-busy') === 'true') return 'jnd-status-control';
+        // jnd-inline-control is shared by the log, WebUI and console buttons and does not tell them apart.
+        return Array.from(element.classList).find(name => name !== 'jnd-inline-control' && /^jnd-.+-control$/.test(name)) || '';
+    }
+
+    /* Remember the keyboard position. Mouse users keep the behavior without focus. */
+    function captureOverlayFocus() {
+        const active = document.activeElement;
+        if (!active || !state.overlay?.contains(active) || !active.matches(':focus-visible')) return null;
+        return {
+            index: overlayFocusables().indexOf(active),
+            label: focusRowLabel(active),
+            href: focusRowHref(active),
+            control: focusClass(active),
+        };
+    }
+
+    function restoreOverlayFocus(saved) {
+        if (!saved) return;
+        const focusable = overlayFocusables();
+        if (!focusable.length) return;
+        const named = saved.label ? focusable.filter(el => focusRowLabel(el) === saved.label) : [];
+        // A pool and a remote share can have the same name.
+        const exact = named.filter(el => focusRowHref(el) === saved.href);
+        const row = exact.length ? exact : named;
+        // Only links may stand in: a button would act on something the user did not choose.
+        const links = focusable.filter(el => el.tagName === 'A');
+        const before = focusable.slice(0, saved.index + 1).filter(el => el.tagName === 'A').length;
+        const next = row.find(el => focusClass(el) === saved.control) ||
+            row.find(el => el.tagName === 'A') ||
+            links[Math.min(before, links.length - 1)] ||
+            state.activeNavItem?.querySelector(':scope > a');
+        next?.focus({preventScroll: true});
+    }
+
+    function menuSignature(items) {
+        return JSON.stringify([state.activeTarget, items, [...state.transitions.values()].map(t => [t.key, t.action])]);
+    }
+
+    /* A redraw between press and release would swallow the click. */
+    function releasePress() {
+        if (!state.pressed) return;
+        setTimeout(() => {
+            state.pressed = false;
+            const pending = state.pendingItems;
+            state.pendingItems = null;
+            if (!pending || pending.target !== state.activeTarget) return;
+            renderMenu(pending.items);
+            requestAnimationFrame(positionOverlay);
+        }, 0);
+    }
+
     function renderMenu(items) {
         ensureOverlay();
-        state.scroll.replaceChildren();
-
         const safeItems = Array.isArray(items) ? items : [];
+
+        if (state.pressed) {
+            state.pendingItems = {target: state.activeTarget, items: safeItems};
+            return;
+        }
+
+        pruneExpiredTransitions();
+        const signature = menuSignature(safeItems);
+        if (signature === state.renderedSignature) return;
+
+        const focus = captureOverlayFocus();
+        state.scroll.replaceChildren();
+        state.renderedSignature = signature;
+
         if (!safeItems.length) {
             renderItems([{type: 'item', label: 'No navigation items available', href: null}], state.scroll);
         } else {
             renderItems(safeItems, state.scroll);
         }
+        restoreOverlayFocus(focus);
     }
 
     function positionOverlay() {
@@ -923,6 +1216,7 @@
         const bottomClearance = rootRem;
         const sidebar = document.documentElement.classList.contains('Theme--sidebar');
 
+        const scrolled = scroll.scrollTop;
         scroll.classList.remove('jnd-scroll-constrained');
         scroll.style.maxHeight = '';
 
@@ -970,6 +1264,7 @@
         if (availableScrollHeight > 0 && scroll.scrollHeight > availableScrollHeight) {
             scroll.style.maxHeight = `${availableScrollHeight}px`;
             scroll.classList.add('jnd-scroll-constrained');
+            if (scroll.scrollTop !== scrolled) scroll.scrollTop = scrolled;
         }
 
         const estimatedSubmenuWidth = 430;
@@ -993,7 +1288,11 @@
     }
 
     function scheduleClose() {
+        cancelOpen();
         cancelClose();
+        // A finger cannot leave the menu. After a tap that redraws the menu, some browsers report
+        // that a mouse has left it. A tap elsewhere closes the menu.
+        if (state.touching) return;
         state.closeTimer = setTimeout(closeMenu, HOVER_CLOSE_MS);
     }
 
@@ -1001,6 +1300,8 @@
         cancelOpen();
         cancelClose();
         stopTransitionPolling();
+        state.pendingItems = null;
+        state.pressed = false;
 
         if (state.overlay) {
             state.overlay.classList.remove('jnd-visible', 'jnd-flip-submenus');
@@ -1059,10 +1360,7 @@
         if (state.activeTarget !== target || state.activeNavItem !== navItem) return;
 
         renderMenu(items);
-
-        if (hasTransitionsFor(target)) {
-            scheduleTransitionPolling();
-        }
+        scheduleTransitionPolling();
 
         requestAnimationFrame(() => {
             positionOverlay();
@@ -1081,13 +1379,29 @@
             return;
         }
 
-        if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+        // A held Enter or Space must not press the button that follows on the first action.
+        if (event.key === ' ' && !event.repeat) state.spaceTarget = event.target;
+        if (['Enter', ' '].includes(event.key) && event.repeat && event.target.closest?.('button')) {
+            event.preventDefault();
+            return;
+        }
 
-        const focusable = Array.from(
-            state.overlay.querySelectorAll('a[href], button:not([disabled]), .jnd-submenu-trigger[tabindex="0"]')
-        ).filter(el => el.offsetParent !== null);
+        if (!['ArrowDown', 'ArrowUp', 'Tab'].includes(event.key)) return;
 
+        const focusable = overlayFocusables();
         if (!focusable.length) return;
+
+        if (event.key === 'Tab') {
+            const edge = event.shiftKey ? focusable[0] : focusable[focusable.length - 1];
+            if (document.activeElement !== edge) return;
+
+            // Leave through the navigation item: Shift+Tab stops there, Tab goes on to the next one.
+            const anchor = state.activeNavItem?.querySelector(':scope > a');
+            if (event.shiftKey) event.preventDefault();
+            anchor?.focus();
+            closeMenu();
+            return;
+        }
 
         event.preventDefault();
         const current = Math.max(0, focusable.indexOf(document.activeElement));
@@ -1098,7 +1412,10 @@
     function sessionCacheKey(key) {
         const server = cleanText(window.location.host).toLowerCase();
         const unraid = cleanText(BOOT.unraidVersion) || 'unknown';
-        return `${SESSION_CACHE_PREFIX}:${SESSION_CACHE_SCHEMA}:${server}:${unraid}:${BUILD}:${key}`;
+        // Items depend on these settings; do not reuse them after a change.
+        const quick = BOOT.features?.quickActions;
+        const settings = `${quick?.docker === true ? 1 : 0}${quick?.vms === true ? 1 : 0}${SORT_MODE}`;
+        return `${SESSION_CACHE_PREFIX}:${SESSION_CACHE_SCHEMA}:${server}:${unraid}:${BUILD}:${settings}:${key}`;
     }
 
     function validCachedItems(items) {
@@ -1153,7 +1470,8 @@
                 if (kind === 'vm' && action !== (stateName === 'started' ? 'domain-stop' : 'domain-start')) return false;
             }
 
-            if (item.webui !== null && item.webui !== undefined && !safeWebUrl(item.webui)) return false;
+            // Stopped containers report templates such as http://[IP]:[PORT:80]/. The button checks the address itself.
+            if (item.webui !== null && item.webui !== undefined && (typeof item.webui !== 'string' || item.webui.length > 4096)) return false;
             if (item.vncConsole !== null && item.vncConsole !== undefined && !safeSameOriginUrl(item.vncConsole)) return false;
 
             if (item.log !== null && item.log !== undefined) {
@@ -1251,6 +1569,11 @@
         } catch (_) {}
     }
 
+    /* The web server stopped waiting for PHP. The action itself goes on. */
+    function gatewayGaveUp(status) {
+        return Number(status || 0) === 504;
+    }
+
     function jqAjax(options) {
         return new Promise((resolve, reject) => {
             if (!window.jQuery?.ajax) {
@@ -1265,7 +1588,16 @@
             });
 
             request.done(resolve);
-            request.fail((_xhr, status, error) => reject(new Error(error || status || 'AJAX request failed')));
+            request.fail((xhr, status, error) => {
+                const failure = new Error(error || status || 'AJAX request failed');
+                failure.timedOut = status === 'timeout' || gatewayGaveUp(xhr?.status);
+                // Decided now: by the time the error is handled, the page may be back.
+                failure.canceledByLeaving =
+                    (status === 'error' || status === 'abort') &&
+                    Number(xhr?.status || 0) === 0 &&
+                    leavingPage();
+                reject(failure);
+            });
         });
     }
 
@@ -1352,7 +1684,10 @@
         invalidateProviderObservation(target);
         publishSync('begin', target, control, expectedState);
 
+        const focus = captureOverlayFocus();
         button.replaceWith(createTransitionIndicator(transition, item));
+        state.renderedSignature = null;
+        restoreOverlayFocus(focus);
 
         try {
             if (kind === 'docker') {
@@ -1369,6 +1704,12 @@
                     },
                 });
 
+                if (data?.success === null) {
+                    // Unraid stopped waiting for Docker before Docker answered.
+                    const failure = new Error('Docker has not answered yet');
+                    failure.timedOut = true;
+                    throw failure;
+                }
                 if (data?.success !== true) {
                     throw new Error(typeof data?.success === 'string' ? data.success : 'Docker action failed.');
                 }
@@ -1391,9 +1732,10 @@
                 }
             }
 
-            markTransitionActionComplete(control);
-            cacheInvalidate(target, {bumpEpoch: false});
-            publishSync('refresh', target, control, expectedState);
+            markTransitionActionComplete(control, kind === 'docker');
+            // A request that was sent before Docker answered may still report the old state.
+            invalidateProviderObservation(target);
+            publishSync('refresh', target, control, expectedState, kind === 'docker');
 
             await new Promise(resolve => setTimeout(resolve, NATIVE_LIFECYCLE_REFRESH_DELAY_MS));
             refreshStockPage(target);
@@ -1407,11 +1749,27 @@
                     }
                 } catch (_) {}
 
-                if (hasTransitionsFor(target)) {
-                    scheduleTransitionPolling();
-                }
+                scheduleTransitionPolling();
             }
         } catch (error) {
+            // Leaving the page cancels the request, not the action. The next page takes over.
+            // If the page is still or again there, it has to keep watching itself.
+            if (error?.canceledByLeaving === true) {
+                watchTransitionOnly(transition);
+                scheduleTransitionPolling();
+                return;
+            }
+
+            if (error?.timedOut === true) {
+                // Unraid is still working on it. That is no failure: watch the state instead.
+                console.warn(`[JND] ${kind} quick action has not been answered yet; watching its state.`);
+                markTransitionActionComplete(control);
+                invalidateProviderObservation(target);
+                publishSync('refresh', target, control, expectedState);
+                refreshOpenProvider(target, 'unanswered action');
+                return;
+            }
+
             clearTransition(control);
             publishSync('cancel', target, control, expectedState);
             console.warn(`[JND] ${kind} quick action failed:`, error);
@@ -1427,6 +1785,9 @@
                     requestAnimationFrame(positionOverlay);
                 }
             } catch (_) {}
+
+            // Another container or VM may still be starting or stopping.
+            scheduleTransitionPolling();
         }
     }
 
@@ -1587,7 +1948,7 @@
         }
 
         const dynamic = ['Docker', 'VMs'].includes(target);
-        const maxAge = dynamic ? DYNAMIC_CACHE_MS : STATIC_CACHE_MS;
+        const maxAge = dynamic ? (isUnsettled(target) ? -1 : DYNAMIC_CACHE_MS) : STATIC_CACHE_MS;
         const forceFresh = options?.forceFresh === true;
 
         if (!forceFresh) {
@@ -1623,7 +1984,11 @@
             }
         }
 
-        return refreshProvider(target, {renderIfOpen: false});
+        const request = refreshProvider(target, {renderIfOpen: false});
+        const items = await request;
+        // The request was already running when an action changed something. Its answer may be old.
+        if (request.observationEpoch !== providerEpoch(target)) return refreshProvider(target, {renderIfOpen: false});
+        return items;
     }
 
     function refreshProvider(target, options = {}) {
@@ -1636,8 +2001,9 @@
         const observationEpoch = providerEpoch(target);
         const request = loadDynamicProvider(provider)
             .then(items => {
-                const normalized = sortItemsForTarget(target, items);
-                reconcileTransitions(target, normalized);
+                const observed = sortItemsForTarget(target, items);
+                // Changes every second, so it must not count as a change of the menu.
+                const normalized = observed.map(({exitedAgo, ...item}) => item);
 
                 /*
                  * A lifecycle action can begin while this request is in flight.
@@ -1648,6 +2014,8 @@
                     return cloneData(normalized);
                 }
 
+                // Ignore a response from an invalidated provider before reconciling transitions.
+                reconcileTransitions(target, observed);
                 cachePut(target, normalized);
 
                 if (options.renderIfOpen && state.activeTarget === target && state.activeNavItem?.isConnected) {
@@ -1661,6 +2029,7 @@
                 if (state.inFlight.get(target) === request) state.inFlight.delete(target);
             });
 
+        request.observationEpoch = observationEpoch;
         state.inFlight.set(target, request);
         return request;
     }
@@ -1739,8 +2108,10 @@
         }
 
         if (path.endsWith('/plugins/dynamix.vm.manager/include/VMajax.php') &&
-            ['domain-start', 'domain-stop'].includes(action)) {
-            const control = {kind: 'vm', id: cleanText(parsed.uuid), action};
+            ['domain-start', 'domain-start-console', 'domain-start-consoleRV', 'domain-stop', 'domain-destroy'].includes(action)) {
+            // Starting with a console and forcing a stop lead to the same state as the plain actions.
+            const plain = action.startsWith('domain-start') ? 'domain-start' : 'domain-stop';
+            const control = {kind: 'vm', id: cleanText(parsed.uuid), action: plain};
             const expectedState = expectedStateForControl(control);
             return validSyncControl('VMs', control, expectedState)
                 ? {target: 'VMs', control, expectedState}
@@ -1758,7 +2129,7 @@
         }
         if (!response || typeof response !== 'object') return false;
         if (descriptor.target === 'Docker' && Object.prototype.hasOwnProperty.call(response, 'success')) {
-            return response.success !== true;
+            return response.success !== true && response.success !== null;
         }
         if (descriptor.target === 'VMs') {
             return Boolean(response.error);
@@ -1775,22 +2146,37 @@
         return '';
     }
 
+    /* The Dashboard asks the same address for the time server, without the container and VM fields. */
+    function isDashboardReload(url, data) {
+        let path = '';
+        try { path = new URL(String(url || ''), window.location.origin).pathname; }
+        catch (_) { return false; }
+        return path.endsWith('/include/DashboardApps.php') && parseAjaxData(data).docker !== undefined;
+    }
+
     function attachNativeLifecycleObserver() {
         if (!window.jQuery?.fn?.jquery) return;
-        const pagePath = window.location.pathname.replace(/\/+$/, '') || '/';
-        const pageTarget = pagePath === '/Docker' ? 'Docker' : (pagePath === '/VMs' ? 'VMs' : '');
-        if (!pageTarget || !TARGETS.includes(pageTarget)) return;
 
+        // Unraid starts and stops from the Docker and VMs pages and from the Dashboard.
         window.jQuery(document).on('ajaxSend.jndNativeLifecycle', (_event, _xhr, settings) => {
             if (settings?.jndLifecycleOwned === true) return;
+            if (isDashboardReload(settings?.url, settings?.data)) {
+                settings.jndReloadStartedAt = Date.now();
+                return;
+            }
 
             const mutationTarget = nativeMutationTarget(settings?.url, settings?.data);
-            if (!mutationTarget || mutationTarget !== pageTarget) return;
+            if (!mutationTarget || !TARGETS.includes(mutationTarget)) return;
 
             const descriptor = nativeTransitionDescriptor(settings?.url, settings?.data);
-            if (!descriptor || descriptor.target !== pageTarget) return;
+            if (!descriptor || descriptor.target !== mutationTarget) {
+                dropReplacedTransitions(mutationTarget, settings?.data);
+                setUnsettled(mutationTarget, actionId(mutationTarget, settings?.data) ? TRANSITION_TIMEOUT_MS : UNSETTLED_TIMEOUT_MS);
+                invalidateProviderObservation(mutationTarget);
+                return;
+            }
 
-            const snapshot = state.activeTarget === pageTarget ? cachePeek(pageTarget)?.items : null;
+            const snapshot = state.activeTarget === mutationTarget ? cachePeek(mutationTarget)?.items : null;
             beginTransition(descriptor.target, descriptor.control, descriptor.expectedState);
             invalidateProviderObservation(descriptor.target);
             publishSync('begin', descriptor.target, descriptor.control, descriptor.expectedState);
@@ -1799,17 +2185,29 @@
 
         window.jQuery(document).on('ajaxComplete.jndNativeLifecycle', (_event, xhr, settings) => {
             if (settings?.jndLifecycleOwned === true) return;
+            if (isDashboardReload(settings?.url, settings?.data)) {
+                // Also after a failed reload: the menu then shows what Docker or the VM reports.
+                releaseDashboardHolds(Number(settings.jndReloadStartedAt || 0));
+                return;
+            }
 
             const status = Number(xhr?.status || 0);
             const mutationTarget = nativeMutationTarget(settings?.url, settings?.data);
+            const descriptor = mutationTarget ? nativeTransitionDescriptor(settings?.url, settings?.data) : null;
+
+            if (mutationTarget && status === 0 && leavingPage()) {
+                const transition = descriptor ? state.transitions.get(controlKey(descriptor.control)) : null;
+                if (transition) watchTransitionOnly(transition);
+                scheduleTransitionPolling();
+                return;
+            }
 
             if (mutationTarget) {
-                if (mutationTarget !== pageTarget) return;
-                const descriptor = nativeTransitionDescriptor(settings?.url, settings?.data);
-                const failed =
+                if (!TARGETS.includes(mutationTarget)) return;
+                const failed = !gatewayGaveUp(status) && (
                     status < 200 ||
                     status >= 400 ||
-                    nativeMutationApplicationFailed(xhr, descriptor);
+                    nativeMutationApplicationFailed(xhr, descriptor));
 
                 if (failed) {
                     if (descriptor) {
@@ -1818,23 +2216,58 @@
                     }
                     invalidateProviderObservation(mutationTarget);
                     refreshOpenProvider(mutationTarget, 'native failure');
-                } else if (descriptor) {
-                    markTransitionActionComplete(descriptor.control);
-                    publishSync('refresh', descriptor.target, descriptor.control, descriptor.expectedState);
+                } else {
+                    if (descriptor) {
+                        const confirmed = descriptor.target === 'Docker' && xhr?.responseJSON?.success === true;
+                        markTransitionActionComplete(descriptor.control, confirmed);
+                        // "success: null" means that Docker has not answered yet, so it is not final.
+                        if (!gatewayGaveUp(status) && xhr?.responseJSON?.success !== null) holdForDashboard(descriptor.control);
+                        publishSync('refresh', descriptor.target, descriptor.control, descriptor.expectedState, confirmed);
+                    }
+                    // The Dashboard loads no container or VM list afterwards that would trigger this.
+                    invalidateProviderObservation(mutationTarget);
+                    refreshOpenProvider(mutationTarget, 'native action');
                 }
                 return;
             }
 
             if (status < 200 || status >= 400) return;
             const listTarget = nativeListTarget(settings?.url);
-            if (!listTarget || listTarget !== pageTarget) return;
+            if (!listTarget || !TARGETS.includes(listTarget)) return;
             invalidateProviderObservation(listTarget);
             refreshOpenProvider(listTarget, 'native lifecycle');
         });
     }
 
+    function leavingPage() {
+        return Date.now() < state.leavingUntil;
+    }
+
+    function attachPageLeaveMarker() {
+        // Time-limited, because the page stays when the browser only starts a download.
+        const mark = () => { state.leavingUntil = Date.now() + 5000; };
+        window.addEventListener('beforeunload', mark);
+        window.addEventListener('pagehide', mark);
+        window.addEventListener('pageshow', event => {
+            if (event.persisted !== true) {
+                state.leavingUntil = 0;
+                return;
+            }
+
+            // Restored with the Back button: answers to earlier actions were lost with the page.
+            // The browser may report that only now, so the time limit starts again.
+            mark();
+            for (const transition of state.transitions.values()) watchTransitionOnly(transition);
+            scheduleTransitionPolling();
+        });
+    }
+
     function attachBrowserLifecycleRevalidation() {
         document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') revalidateStaleDynamicProviders();
+        });
+        // A visible WebGUI window may regain focus without a visibility change.
+        window.addEventListener('focus', () => {
             if (document.visibilityState === 'visible') revalidateStaleDynamicProviders();
         });
         window.addEventListener('online', revalidateStaleDynamicProviders);
@@ -1855,6 +2288,9 @@
             if (event.key === 'ArrowDown') {
                 event.preventDefault();
                 openMenu(target, navItem, true);
+            } else if ((event.key === 'Escape' || event.key === 'Tab') && state.activeTarget === target) {
+                // The focus stays here if the menu has nothing to select.
+                closeMenu();
             }
         });
     }
@@ -1871,7 +2307,7 @@
         const navTile = compatibilityCheck();
         if (!navTile) return false;
 
-        let count = 0;
+        const attached = [];
 
         for (const target of TARGETS) {
             const anchor = navTile.querySelector(`.nav-item > a[href="/${target}"]`);
@@ -1884,14 +2320,19 @@
             }
 
             attachNav(anchor, target);
-            count++;
+            attached.push(target);
         }
 
-        if (!count) return false;
+        if (!attached.length) return false;
+
+        // Unraid hides a tab whose service is off. Do not request data for it.
+        TARGETS.splice(0, TARGETS.length, ...attached);
 
         ensureOverlay();
+        restoreTransitions();
         attachCrossTabSync();
         attachNativeLifecycleObserver();
+        attachPageLeaveMarker();
         attachBrowserLifecycleRevalidation();
         state.attached = true;
 
@@ -1906,14 +2347,27 @@
         }
         setTimeout(() => { void warmDynamicProviders(); }, 0);
 
+        const rememberInput = event => { state.touching = event.pointerType === 'touch'; };
+        document.addEventListener('pointerdown', rememberInput, true);
+        document.addEventListener('pointermove', rememberInput, {passive: true, capture: true});
+
         document.addEventListener('pointerdown', (event) => {
             if (!state.overlay?.classList.contains('jnd-visible')) return;
             if (state.overlay.contains(event.target) || state.activeNavItem?.contains(event.target)) return;
             closeMenu();
         }, true);
 
+        window.addEventListener('pointerup', releasePress, true);
+        window.addEventListener('pointercancel', releasePress, true);
+        window.addEventListener('contextmenu', releasePress, true);
+        window.addEventListener('dragend', releasePress, true);
+        window.addEventListener('blur', releasePress);
+
         window.addEventListener('resize', positionOverlay, {passive: true});
-        window.addEventListener('scroll', positionOverlay, {passive: true, capture: true});
+        // Placing the menu again while its own list scrolls would stop the scrolling in Safari.
+        window.addEventListener('scroll', event => {
+            if (!state.overlay?.contains(event.target)) positionOverlay();
+        }, {passive: true, capture: true});
 
         console.info(`[JND] Navigation dropdowns ${BUILD} active on Unraid ${BOOT.unraidVersion || 'unknown'}.`);
         return true;
