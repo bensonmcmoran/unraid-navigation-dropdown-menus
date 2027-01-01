@@ -26,6 +26,14 @@ function jnd_post_choice(string $key, array $allowed): ?string {
     return in_array($value, $allowed, true) ? $value : null;
 }
 
+/* The content must be on the drive before it replaces the old file, or a power cut could leave it empty. */
+function jnd_write_synced(string $path, string $content): bool {
+    $handle = @fopen($path, 'wb');
+    if ($handle === false) return false;
+    $ok = @fwrite($handle, $content) === strlen($content) && @fflush($handle) && @fsync($handle);
+    return @fclose($handle) && $ok;
+}
+
 $boolFields = [
     'dropdown_main' => 'DROPDOWN_MAIN',
     'dropdown_shares' => 'DROPDOWN_SHARES',
@@ -112,7 +120,8 @@ if (!is_dir($dir) && !@mkdir($dir, 0755, true) && !is_dir($dir)) {
 }
 
 $tmp = $file . '.tmp.' . getmypid();
-if (@file_put_contents($tmp, $content, LOCK_EX) === false) {
+if (!jnd_write_synced($tmp, $content)) {
+    @unlink($tmp);
     jnd_settings_json(['ok' => false, 'error' => 'Unable to write configuration'], 500);
 }
 @chmod($tmp, 0644);

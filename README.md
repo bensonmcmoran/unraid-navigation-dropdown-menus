@@ -9,6 +9,7 @@ Navigation Dropdown Menus adds configurable dropdown menus to the Unraid WebGUI 
 - Provides configurable hover-open timing of 75, 100, 150, or 200 ms, with 100 ms as the default.
 - Provides Match Unraid order or Alphabetical sorting for Shares, Users, Docker containers, and VMs. Match Unraid order is the default.
 - Displays native-style icons, folder icons for Main and Shares file-browser entries, and configured Unraid user profile images with the stock fallback image.
+- Lists the mounted pools and array disks under Main, together with the boot entry. Servers that start from a USB drive and servers that start from an internal boot pool are both supported.
 - Optionally displays currently mounted Unassigned Devices remote shares under Main when the Unassigned Devices plugin is installed. This is enabled by default.
 - Provides configurable Docker status indicators, native log buttons, and WebUI buttons. WebUI buttons appear only for running containers with a valid WebUI URL reported by Unraid.
 - Provides optional Docker quick start/stop controls through the status icons. Quick actions are disabled by default, and stop confirmation is enabled by default when quick actions are used.
@@ -36,9 +37,9 @@ Real Unraid WebGUI captures showing the plugin across dropdowns, nested settings
 
 - Unraid OS 7.3.2 or later
 
-Initial release validation was performed on Unraid OS 7.3.2.
+Initial release validation was performed on Unraid OS 7.3.2. Version 1.0.3 was tested on Unraid OS 7.4.1, on a server starting from a USB drive and on servers starting from an internal boot pool.
 
-Browser testing was completed with:
+Automated browser tests of version 1.0.3 run in the Chromium, Firefox, and WebKit engines. Browser testing of the initial release was completed with:
 
 - Google Chrome
 - Microsoft Edge
@@ -108,4 +109,4 @@ Navigation Dropdown Menus is licensed under the MIT License. See [LICENSE](LICEN
 
 Navigation Dropdown Menus is provided free to the community.
 
-If you would like to support continued development and maintenance, sponsorship is available through the repository's **Sponsor** button.
+If you would like to support continued development and maintenance, sponsorship is available through [GitHub Sponsors](https://github.com/sponsors/bensonmcmoran).

@@ -11,7 +11,7 @@ function jnd_json($payload, int $status = 200): never {
     http_response_code($status);
     echo json_encode(
         $payload,
-        JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE |
+        JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE |
         JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT
     );
     exit;
@@ -100,9 +100,8 @@ function jnd_ud_remote_items(): array {
         $label = trim((string)basename($mountpoint));
         if ($label === '' || $label === '.' || $label === '/') continue;
 
-        $key = strtolower($mountpoint);
-        if (isset($seen[$key])) continue;
-        $seen[$key] = true;
+        if (isset($seen[$mountpoint])) continue;
+        $seen[$mountpoint] = true;
 
         $items[] = [
             'type' => 'item',
@@ -159,6 +158,14 @@ try {
                 $paused = !empty($info['paused']);
                 $state = $running ? ($paused ? 'paused' : 'started') : 'stopped';
 
+                // Docker says "Exited (1) 5 seconds ago", after 60 seconds "About a minute ago". Later times
+                // do not matter: this shows the menu that a container has started and stopped again.
+                // The text is not translated.
+                $exitedAgo = null;
+                if ($state === 'stopped' && preg_match('/^Exited \(-?\d+\) (?:Less than a second|(\d+) seconds?|(About a minute)) ago$/', (string)($ct['Status'] ?? ''), $match)) {
+                    $exitedAgo = isset($match[2]) ? 60 : (int)($match[1] ?? 0);
+                }
+
                 $template = (string)($info['template'] ?? '');
                 $compose = (string)($ct['ComposeProject'] ?? '');
                 $href = null;
@@ -195,6 +202,7 @@ try {
                     'label' => $name,
                     'href' => $href,
                     'state' => $state,
+                    'exitedAgo' => $exitedAgo,
                     'statusKind' => 'docker',
                     'statusId' => $containerId,
                     'icon' => $icon,

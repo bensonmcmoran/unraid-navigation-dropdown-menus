@@ -4,7 +4,7 @@ import argparse, base64, re, shutil, subprocess, sys, tempfile
 import xml.etree.ElementTree as ET
 
 ROOT=Path(__file__).resolve().parents[1]
-VERSION="1.0.2"
+VERSION="1.0.3"
 MINVER="7.3.2"
 PLUGIN_URL="https://raw.githubusercontent.com/bensonmcmoran/unraid-navigation-dropdown-menus/main/nav.dropdown.menus.plg"
 SUPPORT_URL="https://forums.unraid.net/topic/200761-plugin-navigation-dropdown-menus/"
@@ -16,9 +16,14 @@ def run(cmd,allow_failure=False):
     r=subprocess.run(cmd,text=True,capture_output=True)
     if r.returncode and not allow_failure: raise VError("command failed: "+" ".join(cmd)+"\n"+r.stdout+r.stderr)
     return r
+def show_skips(output):
+    for line in output.splitlines():
+        if line.startswith("SKIP"):print(line)
 def payload(text,name):
     m=re.search(r'<FILE Name="&runtime;/'+re.escape(name)+r'"[^>]*>\s*<INLINE><!\[CDATA\[(.*?)\]\]></INLINE>\s*</FILE>',text,re.S)
     need(m is not None,"missing embedded "+name);return m.group(1)
+def check_named_inventory(named,expected):
+    need(len(named)==len(expected) and set(named)==set(expected),'named FILE inventory mismatch or duplicate')
 def metadata(text):
     need(f'<!ENTITY version "{VERSION}">' in text,"version mismatch")
     need(f'<!ENTITY pluginURL "{PLUGIN_URL}">' in text,"PluginURL mismatch")
@@ -68,6 +73,14 @@ def validate():
     plg=ROOT/"nav.dropdown.menus.plg";text=plg.read_text(encoding="utf-8")
     for p in [plg,ROOT/"ca_profile.xml",ROOT/"plugins/nav.dropdown.menus.xml"]: ET.parse(p)
     metadata(text)
+    need(f"'version' => '{VERSION}'" in (ROOT/'src/NavDropdownMenus.page').read_text(encoding='utf-8'), 'bootstrap version mismatch')
+    need(f'echo " Version: {VERSION}"' in text, 'installer banner version mismatch')
+    need(f"const BUILD = '{VERSION}';" in (ROOT/'src/nav-dropdowns.js').read_text(encoding='utf-8'), 'JS BUILD version mismatch')
+    need(re.search(r'<FILE Name="&runtime;/version\.txt"[^>]*>\s*<INLINE><!\[CDATA\[\s*'+re.escape(VERSION)+r'\s*\]\]></INLINE>',text) is not None, 'embedded version.txt mismatch')
+    need(re.search(r'<FILE Name="&runtime;/\.jnd-production"[^>]*>\s*<INLINE><!\[CDATA\[\s*PLUGIN_ID=nav\.dropdown\.menus\s+VERSION='+re.escape(VERSION)+r'\s+CHANNEL=candidate\s*\]\]></INLINE>',text) is not None, 'embedded ownership marker version mismatch')
+    log=(ROOT/"CHANGELOG.md").read_text(encoding="utf-8").split(f"## {VERSION}",1)[1].split("### Fixed\n",1)[1].split("\n#",1)[0].strip()
+    shown=(ET.parse(plg).getroot().findtext("CHANGES") or "").split(f"### {VERSION}",1)[1].split("#### Fixed\n",1)[1].split("\n#",1)[0].strip()
+    need(shown==log,"change text in the PLG differs from CHANGELOG.md")
     w=ET.parse(ROOT/"plugins/nav.dropdown.menus.xml").getroot()
     need(w.findtext("PluginURL")==PLUGIN_URL,"wrapper PluginURL")
     need(w.findtext("PluginAuthor")=="Furious Rage","wrapper PluginAuthor")
@@ -86,6 +99,16 @@ def validate():
     m=re.search(r'<FILE Name="/tmp/nav\.dropdown\.menus\.icon\.b64"[^>]*>\s*<INLINE><!\[CDATA\[(.*?)\]\]></INLINE>',text,re.S)
     need(m is not None,"embedded icon missing")
     need(base64.b64decode("".join(m.group(1).split()))==(ROOT/"nav.dropdown.menus.png").read_bytes(),"icon mismatch")
+    # Inventory validation is independent of native checksum support.
+    file_nodes=ET.parse(plg).getroot().findall('FILE')
+    named=[node.get('Name') for node in file_nodes if node.get('Name')]
+    expected={f'&runtime;/{name}' for name in ('NavDropdownMenus.page','NavDropdownMenusSettings.page','provider.php','settings.php','nav-dropdowns.css','nav-dropdowns.js','README.md','version.txt','.jnd-production')}
+    expected.add('/tmp/nav.dropdown.menus.icon.b64')
+    # ElementTree expands entities in attribute values; compare resolved runtime paths.
+    runtime_path=re.search(r'<!ENTITY runtime "([^"]+)">',text)
+    need(runtime_path is not None,'runtime entity missing')
+    expected={name.replace('&runtime;',runtime_path.group(1)) for name in expected}
+    check_named_inventory(named,expected)
     names=["NavDropdownMenus.page","NavDropdownMenusSettings.page","provider.php","settings.php","nav-dropdowns.css","nav-dropdowns.js"]
     for n in names:
         s=ROOT/"src"/n;need(payload(text,n)==s.read_text(encoding="utf-8"),"source mismatch "+n)
@@ -106,7 +129,7 @@ def validate():
             s=(ROOT/"src"/n).read_text();need("---\n" in s,"page delimiter "+n)
             f=td/(n+".php");f.write_text(s.split("---\n",1)[1]);run([php,"-l",str(f)])
         d=td/"vars.php";d.write_text("""<?php
-$src=file_get_contents($argv[1]);$parts=explode("---\\n",$src,2);$tokens=token_get_all("<?php\\n".$parts[1]);$depth=0;$vars=[];
+$src=str_replace(chr(13),'',file_get_contents($argv[1]));$parts=explode("---\\n",$src,2);$tokens=token_get_all("<?php\\n".$parts[1]);$depth=0;$vars=[];
 foreach($tokens as $tok){if(is_string($tok)){if($tok==='{')$depth++;elseif($tok==='}')$depth--;}elseif($tok[0]===T_VARIABLE&&$depth===0){$vars[$tok[1]]=true;}}
 ksort($vars);echo implode(",",array_keys($vars));?>""")
         if run([php,"-r",'exit(function_exists("token_get_all")?0:1);'],allow_failure=True).returncode==0:
@@ -119,7 +142,20 @@ ksort($vars);echo implode(",",array_keys($vars));?>""")
             got=",".join(sorted(top_vars))
         need(got=="$jndBootstrap,$jndJsonFlags","top-level vars: "+got)
     run([node,"--check",str(ROOT/"src/nav-dropdowns.js")])
+    r=run([sys.executable,str(ROOT/"tools/boot_fixtures.py"),str(ROOT/"src/NavDropdownMenus.page"),"--baseline",str(ROOT/"tools/fixtures/NavDropdownMenus-1.0.2.page")]);show_skips(r.stdout);need("BOOT_FIXTURES=PASS" in r.stdout,"boot fixtures failed\n"+r.stdout[-800:])
+    r=run([sys.executable,str(ROOT/"tools/sync_plg.py"),"--self-test"]);show_skips(r.stdout);need("SYNC_SELF_TEST=PASS" in r.stdout,"sync helper self-test failed")
+    r=run([node,str(ROOT/"tools/js_fixtures.mjs"),str(ROOT/"src/nav-dropdowns.js")]);need("JS_FIXTURES=PASS" in r.stdout,"js fixtures failed\n"+r.stdout)
+    r=run([sys.executable,str(ROOT/"tools/php_fixtures.py")],allow_failure=True);show_skips(r.stdout);need("PHP_FIXTURES=PASS" in r.stdout,"php fixtures failed\n"+r.stdout+r.stderr)
+    r=run([node,str(ROOT/"tools/browser_tests.mjs"),str(ROOT/"src/nav-dropdowns.js"),str(ROOT/"src/nav-dropdowns.css")],allow_failure=True);show_skips(r.stdout)
+    need(r.returncode==0 and ("BROWSER_TESTS=PASS" in r.stdout or r.stdout.startswith("SKIP")),"browser tests failed\n"+r.stdout+r.stderr)
+    if "BROWSER_TESTS=PASS" in r.stdout:print(r.stdout.strip().splitlines()[-1])
 def selftest():
+    expected={'/runtime/a','/runtime/b'}
+    check_named_inventory(['/runtime/a','/runtime/b'],expected)
+    for bad in (['/runtime/a'],['/runtime/a','/runtime/a'],['/runtime/a','/runtime/b','/unexpected']):
+        try:check_named_inventory(bad,expected)
+        except VError:continue
+        raise VError('negative control accepted invalid named FILE inventory')
     good="\n".join([f'<!ENTITY version "{VERSION}">',f'<!ENTITY pluginURL "{PLUGIN_URL}">',f'<!ENTITY supportURL "{SUPPORT_URL}">','<PLUGIN pluginURL="&pluginURL;" support="&supportURL;" min="7.3.2">'])
     metadata(good)
     for bad in [good.replace(VERSION,"9.9.9",1),good.replace(SUPPORT_URL,"https://example.invalid",1),good+"\n1.0.12"]:
